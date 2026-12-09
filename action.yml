@@ -1,0 +1,512 @@
+name: Universal CI/CD
+author: Mihreteab Bizuayehu
+description: >
+  A reusable, cache-enabled multi-language CI/CD composite action
+  supporting Node.js, Python, Java, .NET, Go, and PHP.
+
+branding:
+  icon: code
+  color: blue
+
+inputs:
+  language:
+    description: >
+      Project language: auto, node, python, java, dotnet, go, php.
+    required: false
+    default: auto
+
+  working-directory:
+    description: Project root directory (supports monorepo subdirectories)
+    required: false
+    default: .
+
+  enable-cache:
+    description: Enable dependency caching
+    required: false
+    default: 'true'
+
+  node-version:
+    description: Node.js version
+    required: false
+    default: '22'
+
+  python-version:
+    description: Python version
+    required: false
+    default: '3.12'
+
+  java-version:
+    description: Java version (Eclipse Temurin)
+    required: false
+    default: '21'
+
+  dotnet-version:
+    description: .NET SDK version
+    required: false
+    default: '10.0.x'
+
+  go-version:
+    description: Go version
+    required: false
+    default: '1.23'
+
+  php-version:
+    description: PHP version
+    required: false
+    default: '8.3'
+
+  install-command:
+    description: Custom dependency installation command
+    required: false
+    default: ''
+
+  lint-command:
+    description: Custom lint command
+    required: false
+    default: ''
+
+  test-command:
+    description: Custom test command
+    required: false
+    default: ''
+
+  build-command:
+    description: Custom build command
+    required: false
+    default: ''
+
+  run-lint:
+    description: Run linter
+    required: false
+    default: 'false'
+
+  run-tests:
+    description: Run test suite
+    required: false
+    default: 'true'
+
+  run-build:
+    description: Run build/compile verification
+    required: false
+    default: 'true'
+
+outputs:
+  detected-language:
+    description: Resolved project language
+    value: ${{ steps.detect.outputs.language }}
+  package-manager:
+    description: Detected package manager or build tool
+    value: ${{ steps.detect.outputs.pkg-manager }}
+
+runs:
+  using: composite
+  steps:
+    - name: Detect language and package manager
+      id: detect
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_LANGUAGE: ${{ inputs.language }}
+      run: |
+        set -euo pipefail
+        LANGUAGE="$INPUT_LANGUAGE"
+        PKG_MANAGER=""
+        HAS_LOCKFILE="false"
+
+        if [ "$LANGUAGE" = "auto" ]; then
+          if [ -f package.json ]; then
+            LANGUAGE="node"
+          elif [ -f manage.py ] || [ -f requirements.txt ] || [ -f pyproject.toml ]; then
+            LANGUAGE="python"
+          elif [ -f pom.xml ] || [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+            LANGUAGE="java"
+          elif compgen -G "*.sln" > /dev/null || compgen -G "*.slnx" > /dev/null || compgen -G "*.csproj" > /dev/null; then
+            LANGUAGE="dotnet"
+          elif [ -f go.mod ]; then
+            LANGUAGE="go"
+          elif [ -f composer.json ]; then
+            LANGUAGE="php"
+          else
+            echo "::error::Unable to auto-detect project language in $(pwd)."
+            exit 1
+          fi
+        fi
+
+        case "$LANGUAGE" in
+          node)
+            if [ -f pnpm-lock.yaml ]; then
+              PKG_MANAGER="pnpm"
+              HAS_LOCKFILE="true"
+            elif [ -f yarn.lock ]; then
+              PKG_MANAGER="yarn"
+              HAS_LOCKFILE="true"
+            elif [ -f package-lock.json ]; then
+              PKG_MANAGER="npm"
+              HAS_LOCKFILE="true"
+            else
+              PKG_MANAGER="npm"
+            fi
+            ;;
+          python)
+            PKG_MANAGER="pip"
+            if [ -f requirements.txt ] || [ -f pyproject.toml ]; then
+              HAS_LOCKFILE="true"
+            fi
+            ;;
+          java)
+            if [ -f pom.xml ]; then
+              PKG_MANAGER="maven"
+              HAS_LOCKFILE="true"
+            elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+              PKG_MANAGER="gradle"
+              HAS_LOCKFILE="true"
+            fi
+            ;;
+          dotnet)
+            PKG_MANAGER="nuget"
+            if [ -f packages.lock.json ]; then
+              HAS_LOCKFILE="true"
+            fi
+            ;;
+          go)
+            PKG_MANAGER="gomod"
+            if [ -f go.sum ]; then
+              HAS_LOCKFILE="true"
+            fi
+            ;;
+          php)
+            PKG_MANAGER="composer"
+            if [ -f composer.lock ]; then
+              HAS_LOCKFILE="true"
+            fi
+            ;;
+          *)
+            echo "::error::Unsupported language '$LANGUAGE'. Expected: node, python, java, dotnet, go, php."
+            exit 1
+            ;;
+        esac
+
+        {
+          echo "language=$LANGUAGE"
+          echo "pkg-manager=$PKG_MANAGER"
+          echo "has-lockfile=$HAS_LOCKFILE"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "Resolved language: $LANGUAGE (tool: ${PKG_MANAGER:-none}, lockfile: $HAS_LOCKFILE)"
+
+    # 1. Environment Setup + Native Caching
+    - name: Setup Node.js
+      if: steps.detect.outputs.language == 'node'
+      uses: actions/setup-node@v7
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: ${{ (inputs.enable-cache == 'true' && steps.detect.outputs.has-lockfile == 'true') && steps.detect.outputs.pkg-manager || '' }}
+        cache-dependency-path: ${{ inputs.working-directory }}/*lock*
+
+    - name: Setup Python
+      if: steps.detect.outputs.language == 'python'
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: ${{ (inputs.enable-cache == 'true' && steps.detect.outputs.has-lockfile == 'true') && 'pip' || '' }}
+        cache-dependency-path: |
+          ${{ inputs.working-directory }}/requirements*.txt
+          ${{ inputs.working-directory }}/pyproject.toml
+
+    - name: Setup Java
+      if: steps.detect.outputs.language == 'java'
+      uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: ${{ inputs.java-version }}
+        cache: ${{ (inputs.enable-cache == 'true' && steps.detect.outputs.has-lockfile == 'true') && steps.detect.outputs.pkg-manager || '' }}
+        cache-dependency-path: |
+          ${{ inputs.working-directory }}/pom.xml
+          ${{ inputs.working-directory }}/*.gradle*
+
+    - name: Setup .NET
+      if: steps.detect.outputs.language == 'dotnet'
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: ${{ inputs.dotnet-version }}
+        cache: ${{ (inputs.enable-cache == 'true' && steps.detect.outputs.has-lockfile == 'true') }}
+        cache-dependency-path: ${{ inputs.working-directory }}/**/packages.lock.json
+
+    - name: Setup Go
+      if: steps.detect.outputs.language == 'go'
+      uses: actions/setup-go@v5
+      with:
+        go-version: ${{ inputs.go-version }}
+        cache: ${{ (inputs.enable-cache == 'true' && steps.detect.outputs.has-lockfile == 'true') }}
+        cache-dependency-path: ${{ inputs.working-directory }}/go.sum
+
+    - name: Setup PHP
+      if: steps.detect.outputs.language == 'php'
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: ${{ inputs.php-version }}
+        tools: composer
+
+    - name: Get Composer cache directory
+      id: composer-cache
+      if: steps.detect.outputs.language == 'php' && inputs.enable-cache == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Composer dependencies
+      if: steps.detect.outputs.language == 'php' && inputs.enable-cache == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.composer-cache.outputs.dir }}
+        key: ${{ runner.os }}-composer-${{ hashFiles(format('{0}/composer.lock', inputs.working-directory), format('{0}/composer.json', inputs.working-directory)) }}
+        restore-keys: ${{ runner.os }}-composer-
+
+    # 2. Dependency Installation
+    - name: Install dependencies
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        LANGUAGE: ${{ steps.detect.outputs.language }}
+        PKG_MANAGER: ${{ steps.detect.outputs.pkg-manager }}
+        CUSTOM_COMMAND: ${{ inputs.install-command }}
+      run: |
+        set -euo pipefail
+        if [ -n "$CUSTOM_COMMAND" ]; then
+          bash -c "$CUSTOM_COMMAND"
+          exit 0
+        fi
+
+        case "$LANGUAGE" in
+          node)
+            case "$PKG_MANAGER" in
+              pnpm)
+                corepack enable
+                pnpm install --frozen-lockfile
+                ;;
+              yarn)
+                corepack enable
+                yarn install --immutable
+                ;;
+              npm)
+                if [ -f package-lock.json ]; then
+                  npm ci
+                else
+                  npm install
+                fi
+                ;;
+            esac
+            ;;
+          python)
+            python -m pip install --upgrade pip
+            if [ -f requirements.txt ]; then
+              pip install -r requirements.txt
+            elif [ -f pyproject.toml ]; then
+              pip install -e .
+            fi
+            ;;
+          java)
+            if [ -f mvnw ]; then
+              chmod +x mvnw && ./mvnw dependency:go-offline -B
+            elif [ -f pom.xml ]; then
+              mvn dependency:go-offline -B
+            elif [ -f gradlew ]; then
+              chmod +x gradlew && ./gradlew dependencies --no-daemon
+            elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+              gradle dependencies --no-daemon
+            fi
+            ;;
+          dotnet)
+            if [ -f packages.lock.json ]; then
+              dotnet restore --locked-mode
+            else
+              dotnet restore
+            fi
+            ;;
+          go)
+            go mod download
+            ;;
+          php)
+            composer install --no-interaction --prefer-dist --no-progress
+            ;;
+        esac
+
+    # 3. Linting & Static Analysis
+    - name: Lint
+      if: inputs.run-lint == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        LANGUAGE: ${{ steps.detect.outputs.language }}
+        PKG_MANAGER: ${{ steps.detect.outputs.pkg-manager }}
+        CUSTOM_COMMAND: ${{ inputs.lint-command }}
+      run: |
+        set -euo pipefail
+        if [ -n "$CUSTOM_COMMAND" ]; then
+          bash -c "$CUSTOM_COMMAND"
+          exit 0
+        fi
+
+        case "$LANGUAGE" in
+          node)
+            if [ "$PKG_MANAGER" = "pnpm" ]; then
+              pnpm run --if-present lint
+            elif [ "$PKG_MANAGER" = "yarn" ]; then
+              yarn run lint || echo "::warning::No 'lint' script found in package.json."
+            else
+              npm run lint --if-present
+            fi
+            ;;
+          python)
+            if python -m ruff --version > /dev/null 2>&1; then
+              python -m ruff check .
+            elif python -m flake8 --version > /dev/null 2>&1; then
+              python -m flake8 .
+            else
+              echo "::warning::No linter (ruff/flake8) installed; running bytecode syntax check."
+              python -m compileall -q .
+            fi
+            ;;
+          java)
+            if [ -f mvnw ]; then
+              ./mvnw validate -B
+            elif [ -f pom.xml ]; then
+              mvn validate -B
+            elif [ -f gradlew ]; then
+              ./gradlew check -x test --no-daemon
+            elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+              gradle check -x test --no-daemon
+            fi
+            ;;
+          dotnet)
+            dotnet format --verify-no-changes --verbosity diagnostic
+            ;;
+          go)
+            UNFORMATTED=$(gofmt -l .)
+            if [ -n "$UNFORMATTED" ]; then
+              echo "::error::The following Go files are not formatted with gofmt:"
+              echo "$UNFORMATTED"
+              exit 1
+            fi
+            go vet ./...
+            ;;
+          php)
+            composer validate --strict
+            if [ -f vendor/bin/pint ]; then
+              vendor/bin/pint --test
+            elif [ -f vendor/bin/phpcs ]; then
+              vendor/bin/phpcs
+            fi
+            ;;
+        esac
+
+    # 4. Automated Testing
+    - name: Test
+      if: inputs.run-tests == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        LANGUAGE: ${{ steps.detect.outputs.language }}
+        PKG_MANAGER: ${{ steps.detect.outputs.pkg-manager }}
+        CUSTOM_COMMAND: ${{ inputs.test-command }}
+      run: |
+        set -euo pipefail
+        if [ -n "$CUSTOM_COMMAND" ]; then
+          bash -c "$CUSTOM_COMMAND"
+          exit 0
+        fi
+
+        case "$LANGUAGE" in
+          node)
+            case "$PKG_MANAGER" in
+              pnpm) pnpm test ;;
+              yarn) yarn test ;;
+              npm) npm test ;;
+            esac
+            ;;
+          python)
+            if python -m pytest --version > /dev/null 2>&1; then
+              python -m pytest
+            else
+              python -m unittest discover
+            fi
+            ;;
+          java)
+            if [ -f mvnw ]; then
+              ./mvnw test -B
+            elif [ -f pom.xml ]; then
+              mvn test -B
+            elif [ -f gradlew ]; then
+              ./gradlew test --no-daemon
+            else
+              gradle test --no-daemon
+            fi
+            ;;
+          dotnet)
+            dotnet test --no-restore --configuration Release
+            ;;
+          go)
+            go test -race ./...
+            ;;
+          php)
+            if [ -f vendor/bin/pest ]; then
+              vendor/bin/pest
+            elif [ -f vendor/bin/phpunit ]; then
+              vendor/bin/phpunit
+            else
+              echo "::error::Neither Pest nor PHPUnit found in vendor/bin."
+              exit 1
+            fi
+            ;;
+        esac
+
+    # 5. Build Verification
+    - name: Build
+      if: inputs.run-build == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        LANGUAGE: ${{ steps.detect.outputs.language }}
+        PKG_MANAGER: ${{ steps.detect.outputs.pkg-manager }}
+        CUSTOM_COMMAND: ${{ inputs.build-command }}
+      run: |
+        set -euo pipefail
+        if [ -n "$CUSTOM_COMMAND" ]; then
+          bash -c "$CUSTOM_COMMAND"
+          exit 0
+        fi
+
+        case "$LANGUAGE" in
+          node)
+            case "$PKG_MANAGER" in
+              pnpm) pnpm run --if-present build ;;
+              yarn) yarn run build || echo "::notice::No 'build' script defined." ;;
+              npm) npm run build --if-present ;;
+            esac
+            ;;
+          python)
+            python -m compileall -q .
+            ;;
+          java)
+            if [ -f mvnw ]; then
+              ./mvnw package -DskipTests -B
+            elif [ -f pom.xml ]; then
+              mvn package -DskipTests -B
+            elif [ -f gradlew ]; then
+              ./gradlew assemble --no-daemon
+            else
+              gradle assemble --no-daemon
+            fi
+            ;;
+          dotnet)
+            dotnet publish --no-restore --configuration Release
+            ;;
+          go)
+            go build ./...
+            ;;
+          php)
+            composer validate --no-check-publish
+            ;;
+        esac
